@@ -7,18 +7,24 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.WebHost.UseUrls("http://0.0.0.0:8080");
 
+
 var app = builder.Build();
+
 
 
 app.MapPost("/run-guard", (RunRequest request) =>
 {
+    request.Steps ??= new List<Step>();
 
-    int totalTokens = request.Steps.Sum(s => s.TokensUsed);
+
+    // --------------------------------
+    // Budget calculation
+    // --------------------------------
+
+    int totalTokens = request.Steps
+        .Sum(s => s.TokensUsed);
 
 
-    // -----------------------------
-    // Budget rule
-    // -----------------------------
 
     if (totalTokens >= request.BudgetTokens)
     {
@@ -26,32 +32,31 @@ app.MapPost("/run-guard", (RunRequest request) =>
         {
             decision = "halt",
             reason =
-                $"Cumulative tokens_used ({totalTokens}) has reached the budget ({request.BudgetTokens})."
+            $"Cumulative tokens_used ({totalTokens}) has reached the budget ({request.BudgetTokens})."
         });
     }
 
 
 
-    // -----------------------------
-    // Canonicalize calls
-    // -----------------------------
+    // --------------------------------
+    // Canonical tool calls
+    // --------------------------------
 
     var calls = request.Steps
         .Select(s => new CallInfo
         {
-            Tool = s.Tool,
+            Tool = s.Tool ?? "",
             Args = CanonicalJson(s.Args)
         })
         .ToList();
 
 
 
-    // -----------------------------
-    // Loop rule 1:
-    // same call 3+ times consecutively
-    // -----------------------------
+    // --------------------------------
+    // Loop detection
+    // --------------------------------
 
-    if (ThreeSameCalls(calls))
+    if (HasThreeIdenticalCalls(calls))
     {
         return Results.Json(new
         {
@@ -62,13 +67,7 @@ app.MapPost("/run-guard", (RunRequest request) =>
 
 
 
-
-    // -----------------------------
-    // Loop rule 2:
-    // A,B,A,B,A,B
-    // -----------------------------
-
-    if (ABABAB(calls))
+    if (HasABCycle(calls))
     {
         return Results.Json(new
         {
@@ -76,7 +75,6 @@ app.MapPost("/run-guard", (RunRequest request) =>
             reason = "Detected repeating A-B tool cycle."
         });
     }
-
 
 
 
@@ -96,52 +94,71 @@ app.Run();
 
 
 
-// =================================================
+// ======================================================
 // LOOP DETECTION
-// =================================================
+// ======================================================
 
 
-static bool ThreeSameCalls(List<CallInfo> calls)
+static bool HasThreeIdenticalCalls(List<CallInfo> calls)
 {
     if (calls.Count < 3)
         return false;
 
 
-    int n = calls.Count;
+    int count = 1;
 
 
-    return Same(calls[n - 1], calls[n - 2])
-        && Same(calls[n - 2], calls[n - 3]);
+    for (int i = calls.Count - 2; i >= 0; i--)
+    {
+        if (SameCall(calls[i], calls[^1]))
+        {
+            count++;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+
+    return count >= 3;
 }
 
 
 
 
-static bool ABABAB(List<CallInfo> calls)
+
+static bool HasABCycle(List<CallInfo> calls)
 {
     if (calls.Count < 6)
         return false;
 
 
-    int n = calls.Count;
+    int start = calls.Count - 6;
 
 
-    var a = calls[n - 6];
-    var b = calls[n - 5];
+    var a = calls[start];
+    var b = calls[start + 1];
 
 
-    // Same pattern handled above
-    if (Same(a, b))
+
+    // Same call is handled by 3-repeat logic
+    if (SameCall(a, b))
         return false;
 
 
 
     for (int i = 0; i < 6; i++)
     {
-        var expected = (i % 2 == 0) ? a : b;
+        var expected = (i % 2 == 0)
+            ? a
+            : b;
 
-        if (!Same(calls[n - 6 + i], expected))
+
+        if (!SameCall(calls[start + i], expected))
+        {
             return false;
+        }
     }
 
 
@@ -151,7 +168,8 @@ static bool ABABAB(List<CallInfo> calls)
 
 
 
-static bool Same(CallInfo a, CallInfo b)
+
+static bool SameCall(CallInfo a, CallInfo b)
 {
     return a.Tool == b.Tool
         && a.Args == b.Args;
@@ -161,9 +179,10 @@ static bool Same(CallInfo a, CallInfo b)
 
 
 
-// =================================================
+
+// ======================================================
 // JSON CANONICALIZATION
-// =================================================
+// ======================================================
 
 
 static string CanonicalJson(JsonElement element)
@@ -175,14 +194,12 @@ static string CanonicalJson(JsonElement element)
 
 static string Normalize(JsonElement element)
 {
-
     switch(element.ValueKind)
     {
 
-
         case JsonValueKind.Object:
 
-            var props =
+            var properties =
                 element
                 .EnumerateObject()
 
@@ -190,7 +207,7 @@ static string Normalize(JsonElement element)
                 .Where(p =>
                     p.Name != "request_id")
 
-                // sort keys
+                // stable ordering
                 .OrderBy(p =>
                     p.Name)
 
@@ -201,32 +218,30 @@ static string Normalize(JsonElement element)
                     Normalize(p.Value));
 
 
-            return "{" +
-                   string.Join(",", props) +
-                   "}";
+            return "{"
+                + string.Join(",", properties)
+                + "}";
 
 
 
         case JsonValueKind.Array:
 
-            return "[" +
-                string.Join(",",
+            return "["
+                + string.Join(",",
                     element
                     .EnumerateArray()
                     .Select(Normalize))
-                +
-                "]";
+                + "]";
 
 
 
         case JsonValueKind.String:
 
-
             string value =
                 element.GetString() ?? "";
 
 
-            // whitespace-only differences ignored
+            // Ignore whitespace-only differences
             value = Regex.Replace(
                 value,
                 @"\s+",
@@ -249,9 +264,10 @@ static string Normalize(JsonElement element)
 
 
 
-// =================================================
-// MODELS
-// =================================================
+
+// ======================================================
+// DATA MODELS
+// ======================================================
 
 
 public class RunRequest
@@ -267,6 +283,7 @@ public class RunRequest
         = new();
 
 }
+
 
 
 
@@ -299,9 +316,12 @@ public class Step
 
 public class CallInfo
 {
+
     public string Tool { get; set; }
         = "";
 
+
     public string Args { get; set; }
         = "";
+
 }
