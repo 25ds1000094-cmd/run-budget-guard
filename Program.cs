@@ -1,21 +1,19 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Render compatibility
 builder.WebHost.UseUrls("http://0.0.0.0:8080");
-
 
 var app = builder.Build();
 
 
-
 app.MapPost("/run-guard", (RunRequest request) =>
 {
-    int totalTokens = request.Steps.Sum(s => s.TokensUsed);
 
+    int totalTokens = request.Steps.Sum(s => s.TokensUsed);
 
 
     // -----------------------------
@@ -38,21 +36,22 @@ app.MapPost("/run-guard", (RunRequest request) =>
     // Canonicalize calls
     // -----------------------------
 
-    List<ToolCall> calls = request.Steps
-        .Select(step => new ToolCall
+    var calls = request.Steps
+        .Select(s => new CallInfo
         {
-            Tool = step.Tool,
-            Args = Canonicalize(step.Args)
+            Tool = s.Tool,
+            Args = CanonicalJson(s.Args)
         })
         .ToList();
 
 
 
     // -----------------------------
-    // Loop checks
+    // Loop rule 1:
+    // same call 3+ times consecutively
     // -----------------------------
 
-    if (HasThreeIdenticalCalls(calls))
+    if (ThreeSameCalls(calls))
     {
         return Results.Json(new
         {
@@ -63,14 +62,21 @@ app.MapPost("/run-guard", (RunRequest request) =>
 
 
 
-    if (HasTwoStepCycle(calls))
+
+    // -----------------------------
+    // Loop rule 2:
+    // A,B,A,B,A,B
+    // -----------------------------
+
+    if (ABABAB(calls))
     {
         return Results.Json(new
         {
             decision = "halt",
-            reason = "Detected repeating two-step tool call cycle."
+            reason = "Detected repeating A-B tool cycle."
         });
     }
+
 
 
 
@@ -89,59 +95,53 @@ app.Run();
 
 
 
-// =====================================================
+
+// =================================================
 // LOOP DETECTION
-// =====================================================
+// =================================================
 
 
-static bool HasThreeIdenticalCalls(List<ToolCall> calls)
+static bool ThreeSameCalls(List<CallInfo> calls)
 {
     if (calls.Count < 3)
         return false;
 
 
-    int last = calls.Count - 1;
+    int n = calls.Count;
 
 
-    return SameCall(calls[last], calls[last - 1])
-        && SameCall(calls[last], calls[last - 2]);
+    return Same(calls[n - 1], calls[n - 2])
+        && Same(calls[n - 2], calls[n - 3]);
 }
 
 
 
 
-
-static bool HasTwoStepCycle(List<ToolCall> calls)
+static bool ABABAB(List<CallInfo> calls)
 {
     if (calls.Count < 6)
         return false;
 
 
-    int start = calls.Count - 6;
+    int n = calls.Count;
 
 
-    ToolCall a = calls[start];
-    ToolCall b = calls[start + 1];
+    var a = calls[n - 6];
+    var b = calls[n - 5];
 
 
-
-    // If A and B are the same,
-    // the repeat detector handles it.
-    if (SameCall(a, b))
+    // Same pattern handled above
+    if (Same(a, b))
         return false;
 
 
 
     for (int i = 0; i < 6; i++)
     {
-        ToolCall expected =
-            (i % 2 == 0) ? a : b;
+        var expected = (i % 2 == 0) ? a : b;
 
-
-        if (!SameCall(calls[start + i], expected))
-        {
+        if (!Same(calls[n - 6 + i], expected))
             return false;
-        }
     }
 
 
@@ -151,8 +151,7 @@ static bool HasTwoStepCycle(List<ToolCall> calls)
 
 
 
-
-static bool SameCall(ToolCall a, ToolCall b)
+static bool Same(CallInfo a, CallInfo b)
 {
     return a.Tool == b.Tool
         && a.Args == b.Args;
@@ -162,58 +161,59 @@ static bool SameCall(ToolCall a, ToolCall b)
 
 
 
-// =====================================================
+// =================================================
 // JSON CANONICALIZATION
-// =====================================================
+// =================================================
 
 
-static string Canonicalize(JsonElement element)
+static string CanonicalJson(JsonElement element)
 {
-    return NormalizeJson(element);
+    return Normalize(element);
 }
 
 
 
-static string NormalizeJson(JsonElement element)
+static string Normalize(JsonElement element)
 {
-    switch (element.ValueKind)
+
+    switch(element.ValueKind)
     {
+
 
         case JsonValueKind.Object:
 
-            return "{"
-                +
-                string.Join(",",
-                    element
-                    .EnumerateObject()
+            var props =
+                element
+                .EnumerateObject()
 
-                    // remove tracing field
-                    .Where(p => p.Name != "request_id")
+                // remove tracing id
+                .Where(p =>
+                    p.Name != "request_id")
 
-                    // stable ordering
-                    .OrderBy(p => p.Name)
+                // sort keys
+                .OrderBy(p =>
+                    p.Name)
 
-                    .Select(p =>
-                        "\"" +
-                        p.Name +
-                        "\":" +
-                        NormalizeJson(p.Value)
-                    )
-                )
-                +
-                "}";
+                .Select(p =>
+                    "\"" +
+                    p.Name +
+                    "\":" +
+                    Normalize(p.Value));
+
+
+            return "{" +
+                   string.Join(",", props) +
+                   "}";
 
 
 
         case JsonValueKind.Array:
 
-            return "["
-                +
+            return "[" +
                 string.Join(",",
                     element
                     .EnumerateArray()
-                    .Select(NormalizeJson)
-                )
+                    .Select(Normalize))
                 +
                 "]";
 
@@ -221,19 +221,18 @@ static string NormalizeJson(JsonElement element)
 
         case JsonValueKind.String:
 
+
             string value =
                 element.GetString() ?? "";
 
 
-            // Remove only formatting whitespace differences.
-            // Keep meaningful spaces.
+            // whitespace-only differences ignored
             value = Regex.Replace(
                 value,
                 @"\s+",
                 " "
             )
             .Trim();
-
 
 
             return JsonSerializer.Serialize(value);
@@ -250,38 +249,55 @@ static string NormalizeJson(JsonElement element)
 
 
 
-// =====================================================
+// =================================================
 // MODELS
-// =====================================================
+// =================================================
 
 
 public class RunRequest
 {
+
+    [JsonPropertyName("budget_tokens")]
     public int BudgetTokens { get; set; }
 
+
+
+    [JsonPropertyName("steps")]
     public List<Step> Steps { get; set; }
         = new();
-}
 
+}
 
 
 
 public class Step
 {
+
+    [JsonPropertyName("step_number")]
     public int StepNumber { get; set; }
 
+
+
+    [JsonPropertyName("tool")]
     public string Tool { get; set; }
         = "";
 
+
+
+    [JsonPropertyName("args")]
     public JsonElement Args { get; set; }
 
+
+
+    [JsonPropertyName("tokens_used")]
     public int TokensUsed { get; set; }
+
 }
 
 
 
 
-public class ToolCall
+public class CallInfo
 {
     public string Tool { get; set; }
         = "";
