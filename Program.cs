@@ -10,14 +10,12 @@ app.MapPost("/run-guard", (RunRequest request) =>
     int totalTokens = request.Steps.Sum(x => x.TokensUsed);
 
 
-    // Budget check
     if (totalTokens >= request.BudgetTokens)
     {
         return Results.Json(new
         {
             decision = "halt",
-            reason =
-            $"Cumulative tokens_used ({totalTokens}) has reached the budget ({request.BudgetTokens})."
+            reason = $"Cumulative tokens_used ({totalTokens}) has reached the budget ({request.BudgetTokens})."
         });
     }
 
@@ -31,8 +29,6 @@ app.MapPost("/run-guard", (RunRequest request) =>
         .ToList();
 
 
-
-    // Three identical calls in a row
     if (HasThreeIdenticalCalls(calls))
     {
         return Results.Json(new
@@ -43,8 +39,6 @@ app.MapPost("/run-guard", (RunRequest request) =>
     }
 
 
-
-    // A-B-A-B-A-B cycle
     if (HasABCycle(calls))
     {
         return Results.Json(new
@@ -55,13 +49,11 @@ app.MapPost("/run-guard", (RunRequest request) =>
     }
 
 
-
     return Results.Json(new
     {
         decision = "continue",
         reason = "Well under budget; no loop detected."
     });
-
 });
 
 
@@ -69,36 +61,7 @@ app.Run();
 
 
 
-
-// ---------------- MODELS ----------------
-
-
-record RunRequest
-{
-    public int BudgetTokens { get; set; }
-    public List<Step> Steps { get; set; } = new();
-}
-
-
-record Step
-{
-    public int StepNumber { get; set; }
-    public string Tool { get; set; } = "";
-    public JsonElement Args { get; set; }
-    public int TokensUsed { get; set; }
-}
-
-
-class ToolCall
-{
-    public string Tool { get; set; } = "";
-    public string Args { get; set; } = "";
-}
-
-
-
-
-// ---------------- LOOP DETECTION ----------------
+// ---------------- FUNCTIONS ----------------
 
 
 static bool HasThreeIdenticalCalls(List<ToolCall> calls)
@@ -107,16 +70,13 @@ static bool HasThreeIdenticalCalls(List<ToolCall> calls)
         return false;
 
 
-    for(int i = calls.Count - 3; i < calls.Count; i++)
-    {
-        if (calls[i].Tool != calls[^1].Tool ||
-            calls[i].Args != calls[^1].Args)
-        {
-            return false;
-        }
-    }
+    int start = calls.Count - 3;
 
-    return true;
+
+    return calls[start].Tool == calls[start + 1].Tool &&
+           calls[start].Tool == calls[start + 2].Tool &&
+           calls[start].Args == calls[start + 1].Args &&
+           calls[start].Args == calls[start + 2].Args;
 }
 
 
@@ -130,16 +90,15 @@ static bool HasABCycle(List<ToolCall> calls)
     int n = calls.Count;
 
 
-    var a = calls[n-6];
-    var b = calls[n-5];
-
-
-    for(int i = n-6; i < n; i++)
+    for (int i = n - 6; i < n; i++)
     {
-        var expected = ((i-(n-6)) % 2 == 0) ? a : b;
+        var expected = ((i - (n - 6)) % 2 == 0)
+            ? calls[n - 6]
+            : calls[n - 5];
 
-        if(calls[i].Tool != expected.Tool ||
-           calls[i].Args != expected.Args)
+
+        if (calls[i].Tool != expected.Tool ||
+            calls[i].Args != expected.Args)
         {
             return false;
         }
@@ -151,9 +110,6 @@ static bool HasABCycle(List<ToolCall> calls)
 
 
 
-// ---------------- JSON CLEANING ----------------
-
-
 static string Canonicalize(JsonElement element)
 {
     return CleanJson(element);
@@ -163,31 +119,28 @@ static string Canonicalize(JsonElement element)
 
 static string CleanJson(JsonElement element)
 {
-    switch(element.ValueKind)
+    switch (element.ValueKind)
     {
-
         case JsonValueKind.Object:
 
-            var properties =
-                element.EnumerateObject()
-                .Where(p => p.Name != "request_id")
-                .OrderBy(p => p.Name)
-                .Select(p =>
-                    $"\"{p.Name}\":{CleanJson(p.Value)}");
+            var properties = element
+                .EnumerateObject()
+                .Where(x => x.Name != "request_id")
+                .OrderBy(x => x.Name)
+                .Select(x =>
+                    $"\"{x.Name}\":{CleanJson(x.Value)}");
 
 
             return "{" + string.Join(",", properties) + "}";
 
 
-
         case JsonValueKind.Array:
 
             return "[" +
-            string.Join(",",
-                element.EnumerateArray()
-                .Select(CleanJson))
-            + "]";
-
+                   string.Join(",",
+                       element.EnumerateArray()
+                       .Select(CleanJson))
+                   + "]";
 
 
         case JsonValueKind.String:
@@ -200,4 +153,38 @@ static string CleanJson(JsonElement element)
 
             return element.ToString();
     }
+}
+
+
+
+// ---------------- MODELS ----------------
+
+
+public class RunRequest
+{
+    public int BudgetTokens { get; set; }
+
+    public List<Step> Steps { get; set; } = new();
+}
+
+
+
+public class Step
+{
+    public int StepNumber { get; set; }
+
+    public string Tool { get; set; } = "";
+
+    public JsonElement Args { get; set; }
+
+    public int TokensUsed { get; set; }
+}
+
+
+
+public class ToolCall
+{
+    public string Tool { get; set; } = "";
+
+    public string Args { get; set; } = "";
 }
