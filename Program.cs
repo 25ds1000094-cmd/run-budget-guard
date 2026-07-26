@@ -10,10 +10,7 @@ app.MapPost("/run-guard", (RunRequest request) =>
     int totalTokens = request.Steps.Sum(x => x.TokensUsed);
 
 
-    // -----------------------------
-    // Budget check
-    // -----------------------------
-
+    // Budget rule
     if (totalTokens >= request.BudgetTokens)
     {
         return Results.Json(new
@@ -24,42 +21,33 @@ app.MapPost("/run-guard", (RunRequest request) =>
     }
 
 
-
-    // -----------------------------
-    // Prepare canonical calls
-    // -----------------------------
-
     var calls = request.Steps
-        .Select(step => new ToolCall
+        .Select(x => new ToolCall
         {
-            Tool = step.Tool,
-            Args = Canonicalize(step.Args)
+            Tool = x.Tool,
+            Args = Canonicalize(x.Args)
         })
         .ToList();
 
 
 
-    // -----------------------------
-    // Loop checks
-    // -----------------------------
-
-    if (HasThreeIdenticalCalls(calls))
+    if (HasThreeRepeatLoop(calls))
     {
         return Results.Json(new
         {
             decision = "halt",
-            reason = "Detected three or more identical tool calls in a row."
+            reason = "Three identical tool calls repeated consecutively."
         });
     }
 
 
 
-    if (HasABCycle(calls))
+    if (HasAlternatingCycle(calls))
     {
         return Results.Json(new
         {
             decision = "halt",
-            reason = "Detected repeating A-B-A-B-A-B tool call cycle."
+            reason = "Detected repeating two-step tool call cycle."
         });
     }
 
@@ -68,9 +56,8 @@ app.MapPost("/run-guard", (RunRequest request) =>
     return Results.Json(new
     {
         decision = "continue",
-        reason = "Under budget; no repeated loop detected."
+        reason = "Run is under budget and no loop was detected."
     });
-
 });
 
 
@@ -80,55 +67,40 @@ app.Run();
 
 
 
+// ==========================
+// LOOP CHECKS
+// ==========================
 
-// =====================================================
-// LOOP DETECTION
-// =====================================================
 
-
-static bool HasThreeIdenticalCalls(List<ToolCall> calls)
+static bool HasThreeRepeatLoop(List<ToolCall> calls)
 {
     if (calls.Count < 3)
         return false;
 
 
-    int count = 1;
+    int last = calls.Count - 1;
 
 
-    for (int i = calls.Count - 2; i >= 0; i--)
-    {
-        if (SameCall(calls[i], calls[^1]))
-        {
-            count++;
-        }
-        else
-        {
-            break;
-        }
-    }
-
-
-    return count >= 3;
+    return SameCall(calls[last], calls[last - 1]) &&
+           SameCall(calls[last], calls[last - 2]);
 }
 
 
 
-
-static bool HasABCycle(List<ToolCall> calls)
+static bool HasAlternatingCycle(List<ToolCall> calls)
 {
     if (calls.Count < 6)
         return false;
 
 
-    int start = calls.Count - 6;
+    int n = calls.Count;
 
 
-    var a = calls[start];
-    var b = calls[start + 1];
+    var a = calls[n - 6];
+    var b = calls[n - 5];
 
 
-    // A and B cannot be the same call
-    // otherwise it is handled by the 3-repeat detector
+    // Same call handled separately
     if (SameCall(a, b))
         return false;
 
@@ -139,17 +111,13 @@ static bool HasABCycle(List<ToolCall> calls)
         var expected = (i % 2 == 0) ? a : b;
 
 
-        if (!SameCall(calls[start + i], expected))
-        {
+        if (!SameCall(calls[n - 6 + i], expected))
             return false;
-        }
     }
 
 
     return true;
 }
-
-
 
 
 
@@ -163,73 +131,65 @@ static bool SameCall(ToolCall a, ToolCall b)
 
 
 
-// =====================================================
-// JSON CANONICALIZATION
-// =====================================================
+// ==========================
+// JSON NORMALIZATION
+// ==========================
 
 
 static string Canonicalize(JsonElement element)
 {
-    return CleanJson(element);
+    return Normalize(element);
 }
 
 
 
-static string CleanJson(JsonElement element)
+static string Normalize(JsonElement element)
 {
-    switch (element.ValueKind)
+    switch(element.ValueKind)
     {
-
 
         case JsonValueKind.Object:
 
-            var properties = element
-                .EnumerateObject()
-
-                // remove tracing id
-                .Where(p => p.Name != "request_id")
-
-                // sort keys
-                .OrderBy(p => p.Name)
-
-                .Select(p =>
-                    $"\"{p.Name}\":{CleanJson(p.Value)}");
-
-
             return "{" +
-                   string.Join(",", properties) +
-                   "}";
+                string.Join(",",
+                    element
+                    .EnumerateObject()
 
+                    .Where(x => x.Name != "request_id")
+
+                    .OrderBy(x => x.Name)
+
+                    .Select(x =>
+                        "\"" + x.Name +
+                        "\":" +
+                        Normalize(x.Value)))
+                +
+                "}";
 
 
 
         case JsonValueKind.Array:
 
             return "[" +
-                   string.Join(",",
-                       element
-                       .EnumerateArray()
-                       .Select(CleanJson))
-                   +
-                   "]";
-
+                string.Join(",",
+                    element
+                    .EnumerateArray()
+                    .Select(Normalize))
+                +
+                "]";
 
 
 
         case JsonValueKind.String:
 
-
-            string value = element
+            return JsonSerializer.Serialize(
+                element
                 .GetString()?
                 .Trim()
-                .Replace(" ", "")
-                .Replace("\t", "")
-                .Replace("\n", "")
-                ?? "";
-
-
-            return JsonSerializer.Serialize(value);
-
+                .Replace("\n", " ")
+                .Replace("\t", " ")
+                .Replace("  ", " ")
+            );
 
 
 
@@ -243,9 +203,9 @@ static string CleanJson(JsonElement element)
 
 
 
-// =====================================================
-// DATA MODELS
-// =====================================================
+// ==========================
+// MODELS
+// ==========================
 
 
 public class RunRequest
@@ -254,7 +214,6 @@ public class RunRequest
 
     public List<Step> Steps { get; set; } = new();
 }
-
 
 
 
@@ -268,8 +227,6 @@ public class Step
 
     public int TokensUsed { get; set; }
 }
-
-
 
 
 
